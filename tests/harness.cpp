@@ -2723,6 +2723,38 @@ static void TestBundledStylesheetPath() {
     CHECK(BundledFile::None == BundledFileKind(L"C:\\Program Files\\Adobe\\Adobe Premiere Pro 2026"
                                L"\\UXP\\plugins\\p\\a.css",
                                nullptr));
+
+    /*
+        Creative Cloud's shared copy, which is the Home screen Premiere 27.0
+        runs: Adobe's own plugins only, by folder name.
+    */
+    SetUxpSharedDirFrom(L"C:\\Program Files\\Common Files\\");
+
+    relative = nullptr;
+    CHECK(BundledFile::Stylesheet ==
+          BundledFileKind(L"C:\\Program Files\\Common Files\\Adobe\\UXP\\extensions"
+                          L"\\com.adobe.ccx.start-10.16.4\\css\\styles.css",
+                          &relative));
+    CHECK(relative &&
+          wcscmp(relative, L"com.adobe.ccx.start-10.16.4\\css\\styles.css") == 0);
+    CHECK(BundledFile::Script ==
+          BundledFileKind(L"\\\\?\\c:/program files/common files/adobe/uxp/extensions"
+                          L"/COM.ADOBE.uam/main.js",
+                          nullptr));
+    CHECK(BundledFile::None ==
+          BundledFileKind(L"C:\\Program Files\\Common Files\\Adobe\\UXP\\extensions"
+                          L"\\com.vendor.panel\\a.css",
+                          nullptr));  // not Adobe's
+    CHECK(BundledFile::None ==
+          BundledFileKind(L"C:\\Program Files\\Common Files\\Adobe\\UXP\\extensions"
+                          L"\\com.adobe.x\\..\\com.vendor\\a.css",
+                          nullptr));  // climbs back out
+
+    g_uxpSharedDirLength = 0;
+    CHECK(BundledFile::None ==
+          BundledFileKind(L"C:\\Program Files\\Common Files\\Adobe\\UXP\\extensions"
+                          L"\\com.adobe.ccx.start-10.16.4\\css\\styles.css",
+                          nullptr));
 }
 
 static std::string ReadAllFrom(HANDLE file) {
@@ -3233,6 +3265,16 @@ static void CheckTableInImage(HMODULE image, const char* className,
     void* const* vtable = FindVtableByName(image, className, layouts, &slots);
     const VtableLayout* layout = vtable ? LayoutOfLength(layouts, slots) : nullptr;
 
+    /*
+        A class a release stopped building a table for is only absent: 27.0
+        still names BaseSwatchSkin in its RTTI but has no vtable for it. An
+        unmeasured length still fails, since that one reports its length.
+    */
+    if (!vtable && slots == 0 && ImageHasClass(image, className)) {
+        std::printf("static toolkit: %s has no table in this build\n", className);
+        return;
+    }
+
     if (!layout) {
         std::printf("static toolkit: no vtable for %s\n", className);
     }
@@ -3245,11 +3287,24 @@ static void CheckTableInImage(HMODULE image, const char* className,
 }
 
 static void TestStaticToolkit() {
-    const wchar_t* path =
+    // The newest installed Premiere: each year's goes in its own folder.
+    const wchar_t* const kPaths[] = {
+        L"C:\\Program Files\\Adobe\\Adobe Premiere Pro 2027\\"
+        L"Adobe Premiere Pro.exe",
         L"C:\\Program Files\\Adobe\\Adobe Premiere Pro 2026\\"
-        L"Adobe Premiere Pro.exe";
+        L"Adobe Premiere Pro.exe",
+    };
 
-    HMODULE image = LoadImageForReading(path);
+    const wchar_t* path = kPaths[ARRAYSIZE(kPaths) - 1];
+    HMODULE image = nullptr;
+
+    for (const wchar_t* candidate : kPaths) {
+        if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES) {
+            path = candidate;
+            image = LoadImageForReading(path);
+            break;
+        }
+    }
 
     if (!image) {
         std::printf("static toolkit: skipped, nothing to map at %ls\n", path);
@@ -3418,17 +3473,7 @@ static void CheckSlotIsNamed(HMODULE image, const char* className,
     number is meant to reach, which a build without exports cannot show. Needs
     a Premiere that ships the module; without one it says it skipped.
 */
-static void TestLayoutsInModule() {
-    const wchar_t* path =
-        L"C:\\Program Files\\Adobe\\Adobe Premiere Pro 2026\\dvaui.dll";
-
-    HMODULE image = LoadImageForReading(path);
-
-    if (!image) {
-        std::printf("module toolkit: skipped, nothing to map at %ls\n", path);
-        return;
-    }
-
+static void CheckNamedSlotsIn(HMODULE image) {
     for (const ColorVtable& where : kColorVtables) {
         CheckSlotIsNamed(image, where.className, where.layouts,
                          ExportedName(image, kColorSymbols[where.symbol]));
@@ -3453,6 +3498,41 @@ static void TestLayoutsInModule() {
         CHECK(AllocatesObject(supplier[9], 0x98));
         CHECK(AllocatesObject(supplier[10], 0x30));
     }
+}
+
+static void TestLayoutsInModule() {
+    /*
+        After Effects ships the toolkit as a module of its own, with its
+        names, at the version Premiere links in: 2027's carries the 27.0
+        layouts, which Premiere's executable has no names to check against.
+    */
+    const wchar_t* const kOtherModules[] = {
+        L"C:\\Program Files\\Adobe\\Adobe After Effects 2027\\Support Files\\dvaui.dll",
+    };
+
+    for (const wchar_t* other : kOtherModules) {
+        HMODULE module = LoadImageForReading(other);
+
+        if (!module) {
+            std::printf("module toolkit: skipped, nothing to map at %ls\n", other);
+            continue;
+        }
+
+        CheckNamedSlotsIn(module);
+        FreeLibrary(module);
+    }
+
+    const wchar_t* path =
+        L"C:\\Program Files\\Adobe\\Adobe Premiere Pro 2026\\dvaui.dll";
+
+    HMODULE image = LoadImageForReading(path);
+
+    if (!image) {
+        std::printf("module toolkit: skipped, nothing to map at %ls\n", path);
+        return;
+    }
+
+    CheckNamedSlotsIn(image);
 
     // A length this build does not have is passed over for the one it has.
     const char* kSwatch = kContentVtables[0].className;
@@ -3481,13 +3561,13 @@ static void TestLayoutsInModule() {
     int before = g_hookCalls;
 
     g_foundVtableCount = 0;
-    InstallHookFromVtable(image, kSwatch, kOnlyOther, L"UI_Swatch::UI_Draw",
+    InstallHookFromVtable(image, kSwatch, kOnlyOther, nullptr, L"UI_Swatch::UI_Draw",
                           reinterpret_cast<void*>(NewBrush_Hook), &original, &count);
     CHECK(count.installed == 0);
     CHECK(count.missing == 1);
     CHECK(g_hookCalls == before);
 
-    InstallHookFromVtable(image, kSwatch, kContentVtables[0].layouts,
+    InstallHookFromVtable(image, kSwatch, kContentVtables[0].layouts, nullptr,
                           L"UI_Swatch::UI_Draw",
                           reinterpret_cast<void*>(NewBrush_Hook), &original, &count);
     CHECK(count.installed == 1);
@@ -3498,10 +3578,12 @@ static void TestLayoutsInModule() {
 
     size_t first = 0;
     size_t second = 0;
+    void* const* unmeasured = nullptr;
     void* const* one = FindVtableOnce(image, kColorVtables[1].className,
-                                      kColorVtables[1].layouts, &first);
+                                      kColorVtables[1].layouts, &first, &unmeasured);
     void* const* other = FindVtableOnce(image, kColorVtables[2].className,
-                                        kColorVtables[2].layouts, &second);
+                                        kColorVtables[2].layouts, &second,
+                                        &unmeasured);
 
     CHECK(one != nullptr);
     CHECK(one == other);
@@ -3512,6 +3594,140 @@ static void TestLayoutsInModule() {
     g_foundVtableCount = 0;
 
     FreeLibrary(image);
+}
+
+/*
+    Finding a slot by its body, against real builds: Premiere 27.0.1, where
+    the fingerprints were read, and After Effects 2026's dvaui.dll (26.3),
+    whose tables have the older lengths — the version gap the fingerprints are
+    there to cross. Each table is looked up at a length it does not have, so
+    the search is the only way to the slot.
+*/
+struct FingerprintCase {
+    const char* className;
+    const BodyFingerprint* body;
+    int slot27;  // in Premiere 27.0
+    int slot26;  // in dvaui 26.3
+};
+
+static const FingerprintCase kFingerprintCases[] = {
+    {kSurfaceClass, &kPaintRectBody, 7, 7},
+    {".?AVTheme@ui@dvaui@@", &kThemeGetColorBody, 5, 5},
+    {".?AVThemeClient@ui@dvaui@@", &kThemeClientGetColorBody, 1, 1},
+    {".?AVThemeClient@ui@dvaui@@", &kThemeClientGetThemeColorBody, 15, 15},
+    {".?AVV7PopupSkin@v7@skins@dvaui@@", &kV7PopupSwatchBody, 11, 10},
+    {".?AVV6PopupSkin@v6@skins@dvaui@@", &kV6PopupSwatchBody, 11, 10},
+};
+
+// No real table is one slot long, so every table found with this is unmeasured.
+static constexpr VtableLayout kNoLength[kMostLayouts] = {{1, 0}};
+
+static void CheckFingerprintsIn(HMODULE image, bool newer, const char* name) {
+    for (const FingerprintCase& c : kFingerprintCases) {
+        size_t slots = 0;
+        void* const* table = nullptr;
+
+        CHECK(FindVtableByName(image, c.className, kNoLength, &slots, &table) ==
+              nullptr);
+        CHECK(table != nullptr);
+
+        if (!table) {
+            std::printf("fingerprints: no table for %s in %s\n", c.className, name);
+            continue;
+        }
+
+        int expected = newer ? c.slot27 : c.slot26;
+        double score = 0;
+        int slot = SlotByFingerprint(image, table, slots, *c.body, &score);
+
+        if (slot != expected) {
+            std::printf("fingerprints: %s in %s: slot %d (%.2f), expected %d\n",
+                        c.className, name, slot, score, expected);
+        }
+
+        CHECK(slot == expected);
+
+        // Where they were read, the extractor gives back exactly what is stored.
+        if (std::strcmp(name, "Premiere 27") == 0) {
+            BodyFingerprint read;
+            CHECK(ReadBodyFingerprint(image, table[expected], &read));
+            CHECK(FingerprintScore(read, *c.body) == 1.0);
+        }
+    }
+
+    // The supplier: the pen and the brush, by what they allocate.
+    size_t slots = 0;
+    void* const* supplier = nullptr;
+    FindVtableByName(image, kSupplierClass, kNoLength, &slots, &supplier);
+    CHECK(supplier != nullptr);
+
+    if (supplier) {
+        CHECK(UniqueSlotAllocating(image, supplier, slots, 0x98) == 9);
+        CHECK(UniqueSlotAllocating(image, supplier, slots, 0x30) == 10);
+        CHECK(UniqueSlotAllocating(image, supplier, slots, 0x12345) == -1);
+    }
+
+    // The install path: a length nobody measured, found by the body instead.
+    HookCount count;
+    void* original = nullptr;
+    int before = g_hookCalls;
+
+    g_foundVtableCount = 0;
+    InstallHookFromVtable(image, ".?AVTheme@ui@dvaui@@", kNoLength,
+                          &kThemeGetColorBody, L"Theme::GetColor",
+                          reinterpret_cast<void*>(NewBrush_Hook), &original, &count);
+    CHECK(count.installed == 1);
+    CHECK(g_hookCalls == before + 1);
+
+    // And without a fingerprint, still refused.
+    InstallHookFromVtable(image, ".?AVUI_Swatch@controls@dvaui@@", kNoLength,
+                          nullptr, L"UI_Swatch::UI_Draw",
+                          reinterpret_cast<void*>(NewBrush_Hook), &original, &count);
+    CHECK(count.installed == 1);
+    CHECK(count.missing == 1);
+    g_foundVtableCount = 0;
+
+    // A body asked for in a table that does not hold it is refused.
+    void* const* theme = nullptr;
+    FindVtableByName(image, ".?AVTheme@ui@dvaui@@", kNoLength, &slots, &theme);
+
+    if (theme) {
+        CHECK(SlotByFingerprint(image, theme, slots, kV7PopupSwatchBody) == -1);
+    }
+}
+
+static void TestBodyFingerprints() {
+    // The same body twice is a perfect match, and the score is symmetric.
+    CHECK(FingerprintScore(kPaintRectBody, kPaintRectBody) == 1.0);
+    CHECK(FingerprintScore(kPaintRectBody, kThemeGetColorBody) ==
+          FingerprintScore(kThemeGetColorBody, kPaintRectBody));
+    CHECK(FingerprintScore(kPaintRectBody, kV7PopupSwatchBody) < kFingerprintAccept);
+
+    const struct {
+        const wchar_t* path;
+        bool newer;
+        const char* name;
+    } kImages[] = {
+        {L"C:\\Program Files\\Adobe\\Adobe Premiere Pro 2027\\Adobe Premiere Pro.exe",
+         true, "Premiere 27"},
+        // The same release linked as a module: a second body to recognize.
+        {L"C:\\Program Files\\Adobe\\Adobe After Effects 2027\\Support Files\\dvaui.dll",
+         true, "dvaui 27.0"},
+        {L"C:\\Program Files\\Adobe\\Adobe After Effects 2026\\Support Files\\dvaui.dll",
+         false, "dvaui 26.3"},
+    };
+
+    for (const auto& entry : kImages) {
+        HMODULE image = LoadImageForReading(entry.path);
+
+        if (!image) {
+            std::printf("fingerprints: skipped, nothing to map at %ls\n", entry.path);
+            continue;
+        }
+
+        CheckFingerprintsIn(image, entry.newer, entry.name);
+        FreeLibrary(image);
+    }
 }
 
 int main() {
@@ -3548,6 +3764,7 @@ int main() {
     TestVtableLayouts();
     TestLayoutsInModule();
     TestStaticToolkit();
+    TestBodyFingerprints();
     TestMenuTextOptions();
     TestMenuBarGate();
     TestMenuBarTheme();
