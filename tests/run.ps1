@@ -1,5 +1,5 @@
 # Builds premiere-pro-theme.wh.cpp with the compiler Windhawk ships, the way
-# Windhawk builds a mod but with -Wall -Wextra, then builds and runs the logic
+# Windhawk builds a mod but with -Wall -Wextra, for x64 and for ARM64, then builds and runs the logic
 # tests in harness.cpp at -O2 and at -O0. Needs Windhawk and PowerShell 7.
 #
 #   pwsh tests/run.ps1
@@ -33,6 +33,21 @@ try {
         $failed = $true
     } else {
         Write-Host 'mod: built'
+    }
+
+    # "x86-64" covers ARM64 in Windhawk, and the upstream CI builds both.
+    $armLib = $lib.FullName -replace '\\64\\windhawk\.lib$', '\arm64\windhawk.lib'
+    & $clang -std=c++23 -O2 -shared @defines '-DWH_MOD_ID=L"premiere-pro-theme"' `
+        '-DWH_MOD_VERSION=L"1.0.0"' $armLib `
+        -x c++ (Join-Path $repo 'premiere-pro-theme.wh.cpp') -include windhawk_api.h `
+        -target aarch64-w64-mingw32 '-Wl,--export-all-symbols' `
+        -o (Join-Path $out 'premiere-pro-theme-arm64.dll') -ldwmapi -lgdi32 -Wall -Wextra
+
+    if ($LASTEXITCODE) {
+        Write-Host 'mod (ARM64): build failed'
+        $failed = $true
+    } else {
+        Write-Host 'mod (ARM64): built'
     }
 
     foreach ($opt in '-O2', '-O0') {

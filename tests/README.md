@@ -68,6 +68,6 @@ Run them from the repository root, with Windhawk and PowerShell 7 installed:
 
     pwsh tests/run.ps1
 
-The script first builds the mod itself with Windhawk's compiler and
+The script first builds the mod itself, for x64 and ARM64, with Windhawk's compiler and
 `-Wall -Wextra`, then builds and runs the tests at `-O2` and at `-O0`. It exits
 non-zero if anything fails to build or any test fails.
