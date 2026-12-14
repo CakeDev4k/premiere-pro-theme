@@ -1110,9 +1110,18 @@ static void TestMonitorFullSurface() {
     state.viewport.TopLeftX = 8.0f;
     CHECK(!IsFullMonitorState(state));
 
-    // Too small to be a monitor.
-    state.viewport = {0.0f, 0.0f, 320.0f, 200.0f, 0.0f, 1.0f};
-    state.scissor = {0, 0, 320, 200};
+    // A panel shrunk by the user is still a monitor: the first is the size
+    // a real one was when it went back to gray.
+    for (auto [width, height] : {std::pair<LONG, LONG>{793, 288}, {320, 200}, {200, 60}}) {
+        state.viewport = {0.0f, 0.0f, static_cast<float>(width),
+                          static_cast<float>(height), 0.0f, 1.0f};
+        state.scissor = {0, 0, width, height};
+        CHECK(IsFullMonitorState(state));
+    }
+
+    // An icon is not.
+    state.viewport = {0.0f, 0.0f, 48.0f, 48.0f, 0.0f, 1.0f};
+    state.scissor = {0, 0, 48, 48};
     CHECK(!IsFullMonitorState(state));
 }
 
