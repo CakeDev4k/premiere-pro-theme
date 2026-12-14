@@ -777,6 +777,27 @@ static size_t FibonacciIndex(uint64_t value) {
                                (64 - std::countr_zero(Slots)));
 }
 
+/*
+    Puts the thread's last error back when a hook is done.
+
+    A call that succeeded leaves the last error alone, and some callers clear
+    it first and read it after to tell whether anything went wrong. What a hook
+    looks up on its own account afterwards must not answer for them: asking for
+    a dvaui.dll that a 26.3 does not have left ERROR_MOD_NOT_FOUND behind every
+    successful LoadLibrary in the process.
+*/
+class KeepLastError {
+   public:
+    KeepLastError() : m_error(GetLastError()) {}
+    ~KeepLastError() { SetLastError(m_error); }
+
+    KeepLastError(const KeepLastError&) = delete;
+    KeepLastError& operator=(const KeepLastError&) = delete;
+
+   private:
+    DWORD m_error;
+};
+
 // True for the first caller only, whichever thread it is on.
 static bool Claim(volatile LONG* flag) {
     return InterlockedCompareExchange(flag, TRUE, FALSE) == FALSE;
@@ -4317,6 +4338,8 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR fileName, HANDLE file, DWORD flags) {
         return module;
     }
 
+    KeepLastError keep;
+
     /*
         Whether dvaui is loaded now, not whether it is the module just
         returned: it usually arrives as a dependency of something else. Once
@@ -5696,8 +5719,17 @@ static void RedrawProcessWindows() {
     EnumWindows(RedrawTopLevel, 0);
 }
 
+/*
+    A child is not always this process's: an extension panel is drawn by
+    CEPHtmlEngine.exe into a window parented to Premiere's. The create hooks
+    never see those, and the revert skips a window that is not the process's
+    own, so anything set on one here would stay after the mod is gone.
+*/
 static BOOL CALLBACK ApplyToChild(HWND hwnd, LPARAM) {
-    ApplyDarkModeToWindow(hwnd);
+    if (IsOwnWindow(hwnd)) {
+        ApplyDarkModeToWindow(hwnd);
+    }
+
     return TRUE;
 }
 
@@ -5768,6 +5800,7 @@ HWND WINAPI CreateWindowExW_Hook(DWORD exStyle, LPCWSTR className,
 
     // A message-only window never shows, so there is nothing to theme.
     if (hwnd && parent != HWND_MESSAGE) {
+        KeepLastError keep;
         NoteWindowForStaticDisplaySurface(hwnd);
         ApplyDarkModeToWindow(hwnd);
     }
@@ -5795,6 +5828,7 @@ HWND WINAPI CreateWindowExA_Hook(DWORD exStyle, LPCSTR className,
 
     // A message-only window never shows, so there is nothing to theme.
     if (hwnd && parent != HWND_MESSAGE) {
+        KeepLastError keep;
         NoteWindowForStaticDisplaySurface(hwnd);
         ApplyDarkModeToWindow(hwnd);
     }
@@ -5821,6 +5855,13 @@ HRESULT WINAPI SetWindowTheme_Hook(HWND hwnd, LPCWSTR subAppName,
     brush this mod hands out is never deleted. Keyed by color, so switching
     back to a palette already seen adds nothing; past the cap, the system brush
     is returned instead.
+
+    Never deleted by the mod, that is. Windows' own system brushes cannot be
+    destroyed and these can, and the process does it without meaning to:
+    UnregisterClass deletes a class's background brush, which a plugin window
+    commonly takes from GetSysColorBrush. The handle is then dead, or somebody
+    else's object. So a cached brush is checked before it is handed out again
+    and replaced in place when it is no longer the one that was made.
 */
 struct SysBrush {
     COLORREF color;
@@ -5901,10 +5942,18 @@ DWORD WINAPI GetSysColor_Hook(int index) {
     return GetSysColor_Original(index);
 }
 
-static HBRUSH FindSysBrush(COLORREF color) {
+// Whether `brush` is still a solid brush of this color; see SysBrush.
+static bool IsLiveBrush(HBRUSH brush, COLORREF color) {
+    LOGBRUSH info{};
+
+    return GetObjectW(brush, sizeof(info), &info) == sizeof(info) &&
+           info.lbStyle == BS_SOLID && info.lbColor == color;
+}
+
+static SysBrush* FindSysBrush(COLORREF color) {
     for (size_t i = 0; i < g_sysBrushCount; i++) {
         if (g_sysBrushes[i].color == color) {
-            return g_sysBrushes[i].brush;
+            return &g_sysBrushes[i];
         }
     }
 
@@ -5914,7 +5963,8 @@ static HBRUSH FindSysBrush(COLORREF color) {
 /*
     The shared lock covers the common case — a color already cached — so
     concurrent FillRect calls with a system color do not queue behind one
-    another. Only a color seen for the first time takes the exclusive lock.
+    another. Only a color seen for the first time, or one whose brush was
+    destroyed, takes the exclusive lock.
 */
 static HBRUSH ThemeSysBrush(int index) {
     COLORREF mapped;
@@ -5924,22 +5974,30 @@ static HBRUSH ThemeSysBrush(int index) {
     }
 
     AcquireSRWLockShared(&g_brushLock);
-    HBRUSH brush = FindSysBrush(mapped);
+    SysBrush* cached = FindSysBrush(mapped);
+    HBRUSH brush = cached ? cached->brush : nullptr;
     ReleaseSRWLockShared(&g_brushLock);
 
-    if (brush) {
+    if (brush && IsLiveBrush(brush, mapped)) {
         return brush;
     }
 
     AcquireSRWLockExclusive(&g_brushLock);
 
-    brush = FindSysBrush(mapped);
-    bool full = !brush && g_sysBrushCount >= kMaxSysBrushes;
+    cached = FindSysBrush(mapped);
+    bool full = !cached && g_sysBrushCount >= kMaxSysBrushes;
 
-    if (!brush && !full) {
+    if (cached && IsLiveBrush(cached->brush, mapped)) {
+        brush = cached->brush;  // another thread got here first
+    } else if (full) {
+        brush = nullptr;
+    } else {
         brush = CreateSolidBrush(mapped);
 
-        if (brush) {
+        // The dead handle is dropped, not deleted: it is not the mod's now.
+        if (brush && cached) {
+            cached->brush = brush;
+        } else if (brush) {
             g_sysBrushes[g_sysBrushCount] = {mapped, brush};
             g_sysBrushCount++;
         }
@@ -6015,8 +6073,16 @@ SRWLOCK g_themeLock = SRWLOCK_INIT;
 // How many slots have ever been used, which bounds every scan.
 size_t g_menuThemeHighWater = 0;
 
-volatile LONG g_menuThemesFullLogged = FALSE;
+// Which slot a new theme takes when there is none free; see RememberMenuTheme.
+size_t g_menuThemeNext = 0;
 
+/*
+    uxtheme gives every theme it opens a new handle, and closes the ones it
+    opened for a window itself, without the CloseThemeData this mod hooks. So
+    entries are left behind as windows go, and a long session fills the list.
+    The oldest one then makes room: it is almost certainly one of those, where
+    refusing the new one would leave every menu after it unpainted.
+*/
 static void RememberMenuTheme(HTHEME theme) {
     AcquireSRWLockExclusive(&g_themeLock);
 
@@ -6037,12 +6103,12 @@ static void RememberMenuTheme(HTHEME theme) {
         }
     }
 
-    ReleaseSRWLockExclusive(&g_themeLock);
-
-    if (!stored && Claim(&g_menuThemesFullLogged)) {
-        Wh_Log(L"menu theme list full; menus opened from now on are not "
-               L"repainted in the palette");
+    if (!stored) {
+        g_menuThemes[g_menuThemeNext] = theme;
+        g_menuThemeNext = (g_menuThemeNext + 1) % kThemeSlots;
     }
+
+    ReleaseSRWLockExclusive(&g_themeLock);
 }
 
 static bool IsMenuTheme(HTHEME theme) {
@@ -7469,7 +7535,38 @@ constexpr size_t kMaxMonitorStates = 32;
 struct MonitorStateSlot {
     ID3D12GraphicsCommandList* commandList;
     MonitorCommandState state;
+    LONG recording;  // MonitorListEpoch as of this recording
+    LONG root;
 };
+
+/*
+    What happened to a list on any thread, for slots only one thread can see.
+
+    D3D12 asks that a command list is not used by two threads at once, not that
+    it stays on one: a list recorded here can be closed and reset by another
+    thread and then come back. This thread's slot would still hold the old
+    recording's surface and color, and replaying that color under a root
+    signature that never received it is what removes the device.
+
+    So the hooks that end a recording, or unbind its root constants, count it
+    here, and a slot whose count has moved on is stale. Lists share an entry
+    only by collision, which costs the band one repaint in Premiere's gray.
+    Whoever hands a list from one thread to another synchronizes the two, and
+    that orders these counts as well.
+*/
+struct MonitorListEpoch {
+    volatile LONG recording;
+    volatile LONG root;
+};
+
+constexpr size_t kMonitorEpochs = 4096;
+
+MonitorListEpoch g_monitorEpochs[kMonitorEpochs]{};
+
+static MonitorListEpoch& MonitorEpochOf(ID3D12GraphicsCommandList* commandList) {
+    return g_monitorEpochs[FibonacciIndex<kMonitorEpochs>(
+        reinterpret_cast<uintptr_t>(commandList) >> 4)];
+}
 
 thread_local MonitorStateSlot g_monitorStates[kMaxMonitorStates]{};
 thread_local size_t g_monitorStateNext = 0;
@@ -7509,12 +7606,35 @@ static MonitorCommandState* KnownMonitorState(
     }
 
     for (MonitorStateSlot& slot : g_monitorStates) {
-        if (slot.commandList == commandList) {
-            return &slot.state;
+        if (slot.commandList != commandList) {
+            continue;
         }
+
+        const MonitorListEpoch& epoch = MonitorEpochOf(commandList);
+
+        // That recording ended on another thread; see MonitorListEpoch.
+        if (slot.recording != epoch.recording) {
+            slot = MonitorStateSlot{};
+            g_monitorStatesLive--;
+            return nullptr;
+        }
+
+        if (slot.root != epoch.root) {
+            slot.root = epoch.root;
+            slot.state.hasRoot1Color = false;
+        }
+
+        return &slot.state;
     }
 
     return nullptr;
+}
+
+static void StartMonitorSlot(MonitorStateSlot* slot,
+                             ID3D12GraphicsCommandList* commandList) {
+    const MonitorListEpoch& epoch = MonitorEpochOf(commandList);
+
+    *slot = {commandList, MonitorCommandState{}, epoch.recording, epoch.root};
 }
 
 static MonitorCommandState* MonitorStateFor(ID3D12GraphicsCommandList* commandList) {
@@ -7528,8 +7648,7 @@ static MonitorCommandState* MonitorStateFor(ID3D12GraphicsCommandList* commandLi
 
     for (MonitorStateSlot& slot : g_monitorStates) {
         if (!slot.commandList) {
-            slot.commandList = commandList;
-            slot.state = MonitorCommandState{};
+            StartMonitorSlot(&slot, commandList);
             g_monitorStatesLive++;
             return &slot.state;
         }
@@ -7540,8 +7659,7 @@ static MonitorCommandState* MonitorStateFor(ID3D12GraphicsCommandList* commandLi
     MonitorStateSlot& slot = g_monitorStates[g_monitorStateNext];
     g_monitorStateNext = (g_monitorStateNext + 1) % kMaxMonitorStates;
 
-    slot.commandList = commandList;
-    slot.state = MonitorCommandState{};
+    StartMonitorSlot(&slot, commandList);
 
     if (Claim(&g_monitorStatesFullLogged)) {
         Wh_Log(L"monitor band: more than %u command lists recorded on one "
@@ -7554,14 +7672,16 @@ static MonitorCommandState* MonitorStateFor(ID3D12GraphicsCommandList* commandLi
 
 // The recording this list was doing is over; see MonitorReset_Hook.
 static void ForgetMonitorState(ID3D12GraphicsCommandList* commandList) {
+    // For whichever other thread recorded it, before this thread's own slots.
+    InterlockedIncrement(&MonitorEpochOf(commandList).recording);
+
     if (g_monitorStatesLive == 0) {
         return;
     }
 
     for (MonitorStateSlot& slot : g_monitorStates) {
         if (slot.commandList == commandList) {
-            slot.commandList = nullptr;
-            slot.state = MonitorCommandState{};
+            slot = MonitorStateSlot{};
             g_monitorStatesLive--;
             return;
         }
@@ -7800,15 +7920,12 @@ static bool MonitorBandHooksReady() {
     outlive it.
 
     These two are the only hooks here that do not check the setting first.
-    With the layer off nothing is ever recorded, so forgetting costs a walk of
-    eight empty slots — and checking would mean state recorded before the
-    switch went off could still be there when it came back on.
+    With the layer off nothing is ever recorded, so forgetting costs one
+    counter — and checking would mean state recorded before the switch went off
+    could still be there when it came back on.
 
-    The slots are this thread's, and a command list is recorded, closed and
-    reset on one thread because D3D12 requires it. A list closed on another
-    thread would leave its slot behind until the ring came round to it, which
-    costs one stale entry and no wrong color: the slot is only ever reached
-    again through that same list's address.
+    The slots are this thread's and the recording may have been another's, which
+    is what MonitorListEpoch is for.
 */
 HRESULT STDMETHODCALLTYPE
 MonitorReset_Hook(ID3D12GraphicsCommandList* commandList,
@@ -7851,14 +7968,13 @@ MonitorSetGraphicsRootSignature_Hook(ID3D12GraphicsCommandList* commandList,
     MonitorSetGraphicsRootSignature_Original(commandList, rootSignature);
 
     /*
-        Only a list already being followed. A signature set on any other is
-        nothing to this layer, and a thread that records none of
-        DisplaySurface's work does not look at all — see g_monitorStatesLive.
-        No settings read and no map either way.
+        A slot following this list drops its color when it is next looked up,
+        on whichever thread that is. This thread's is looked up now, which is
+        nothing at all on one that records none of DisplaySurface's work — see
+        g_monitorStatesLive. No settings read either way.
     */
-    if (MonitorCommandState* state = KnownMonitorState(commandList)) {
-        state->hasRoot1Color = false;
-    }
+    InterlockedIncrement(&MonitorEpochOf(commandList).root);
+    KnownMonitorState(commandList);
 }
 
 /*
@@ -7895,9 +8011,8 @@ MonitorExecuteBundle_Hook(ID3D12GraphicsCommandList* commandList,
                           ID3D12GraphicsCommandList* bundle) {
     MonitorExecuteBundle_Original(commandList, bundle);
 
-    if (MonitorCommandState* state = KnownMonitorState(commandList)) {
-        state->hasRoot1Color = false;
-    }
+    InterlockedIncrement(&MonitorEpochOf(commandList).root);
+    KnownMonitorState(commandList);
 }
 
 /*

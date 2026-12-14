@@ -39,7 +39,12 @@ the Windhawk API stubbed out. They cover:
   slot table, and that recoloring
   rewrites the band's own color while leaving the black behind the picture
   untouched;
-- the menu theme bookkeeping;
+- a command list that is recorded on one thread and then closed, reset or
+  rebound on another, which must leave nothing behind to replay;
+- the menu theme bookkeeping, including that a full list drops its oldest entry;
+- that a system brush destroyed by a window class going away is replaced;
+- that a successful LoadLibrary still reports no error after the mod's hook;
+- that another process's child window is never themed;
 - how the renamed dvaui functions are counted;
 - the popup swatches under either of their names, the six arguments 26.3 gives
   them passed through in order, inside a content scope, with what the slot

@@ -13,6 +13,7 @@
 #include <cwchar>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct FakeInt {
@@ -513,6 +514,122 @@ static void TestMenuThemes() {
 
     // A null handle is passed straight through, before any Remember/Forget.
     CHECK(TrackMenuTheme(nullptr, L"Menu") == nullptr);
+}
+
+// A list that is full makes room for a new theme instead of refusing it.
+static void TestMenuThemesFull() {
+    for (HTHEME& theme : g_menuThemes) {
+        theme = nullptr;
+    }
+
+    auto handle = [](size_t i) { return reinterpret_cast<HTHEME>(0x10000 + i * 16); };
+
+    for (size_t i = 0; i < kThemeSlots + 10; i++) {
+        RememberMenuTheme(handle(i));
+        CHECK(IsMenuTheme(handle(i)));
+    }
+
+    CHECK(!IsMenuTheme(handle(0)));   // the oldest went
+    CHECK(!IsMenuTheme(handle(9)));
+    CHECK(IsMenuTheme(handle(10)));   // and nothing younger did
+    CHECK(g_menuThemeHighWater == kThemeSlots);
+
+    for (HTHEME& theme : g_menuThemes) {
+        theme = nullptr;
+    }
+
+    g_menuThemeHighWater = 0;
+    g_menuThemeNext = 0;
+}
+
+/*
+    Unregistering a window class deletes its background brush, and a plugin's
+    is often GetSysColorBrush's answer. The next one asked for must be alive.
+*/
+static void TestSysBrushDestroyed() {
+    LoadSettings();
+
+    HBRUSH first = ThemeSysBrush(COLOR_BTNFACE);
+    size_t count = g_sysBrushCount;
+    COLORREF color;
+
+    CHECK(MapSysColor(COLOR_BTNFACE, &color));
+    CHECK(first && IsLiveBrush(first, color));
+    CHECK(ThemeSysBrush(COLOR_BTNFACE) == first);  // cached while it lives
+
+    WNDCLASSW pluginClass{};
+    pluginClass.lpfnWndProc = DefWindowProcW;
+    pluginClass.hInstance = GetModuleHandleW(nullptr);
+    pluginClass.lpszClassName = L"PluginDialog";
+    pluginClass.hbrBackground = first;
+
+    CHECK(RegisterClassW(&pluginClass));
+    CHECK(UnregisterClassW(L"PluginDialog", pluginClass.hInstance));
+    CHECK(!IsLiveBrush(first, color));
+
+    HBRUSH second = ThemeSysBrush(COLOR_BTNFACE);
+    CHECK(second && IsLiveBrush(second, color));
+    CHECK(ThemeSysBrush(COLOR_BTNFACE) == second);
+    CHECK(g_sysBrushCount == count);  // replaced in place, not added
+
+    // A handle that came back as another color's brush is not this one's.
+    CHECK(!IsLiveBrush(second, color ^ 0x010101));
+}
+
+static HMODULE WINAPI FakeLoadLibraryExW(LPCWSTR, HANDLE, DWORD) {
+    SetLastError(ERROR_SUCCESS);
+    return GetModuleHandleW(L"kernel32.dll");
+}
+
+static HMODULE WINAPI FakeFailedLoad(LPCWSTR, HANDLE, DWORD) {
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    return nullptr;
+}
+
+// A load that worked reports no error, whatever the hook looked up after it.
+static void TestLastErrorKept() {
+    LoadSettings();
+
+    LoadLibraryExW_Original = FakeLoadLibraryExW;
+    CHECK(LoadLibraryExW_Hook(L"plugin.dll", nullptr, 0) != nullptr);
+    CHECK(GetLastError() == ERROR_SUCCESS);
+
+    LoadLibraryExW_Original = FakeFailedLoad;
+    CHECK(LoadLibraryExW_Hook(L"plugin.dll", nullptr, 0) == nullptr);
+    CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    LoadLibraryExW_Original = nullptr;
+}
+
+// Another process's window, met while walking Premiere's children, is not touched.
+static void TestForeignChildWindow() {
+    LoadSettings();
+
+    static int s_asked;
+    static HWND s_last;
+    auto previous = g_AllowDarkModeForWindow;
+
+    g_AllowDarkModeForWindow = [](HWND hwnd, bool) WINAPI -> bool {
+        s_asked++;
+        s_last = hwnd;
+        return true;
+    };
+
+    s_asked = 0;
+    HWND shell = GetShellWindow();  // explorer's
+
+    if (shell) {
+        ApplyToChild(shell, 0);
+        CHECK(s_asked == 0);
+    }
+
+    HWND own = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 10, 10, nullptr,
+                               nullptr, nullptr, nullptr);
+    ApplyToChild(own, 0);
+    CHECK(s_asked == 1 && s_last == own);
+
+    DestroyWindow(own);
+    g_AllowDarkModeForWindow = previous;
 }
 
 static void TestGdiProduced() {
@@ -1409,6 +1526,49 @@ static void TestMonitorReset() {
     // And the count comes back with them, or the early-out above never engages
     // again for the rest of the process.
     CHECK(g_monitorStatesLive == 0);
+}
+
+/*
+    A list recorded here, then closed, reset or given another root signature by
+    a second thread. Nothing this thread still remembers of it may be replayed.
+*/
+static void TestMonitorListMovesThread() {
+    auto list = reinterpret_cast<ID3D12GraphicsCommandList*>(0x7000);
+
+    InstallFakeMonitorHooks();
+
+    auto record = [&] {
+        MonitorCommandState* s = MonitorStateFor(list);
+        s->hasViewport = true;
+        s->viewport = {0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
+        SetRootColor(s, 0x1D / 255.0f, 0x1D / 255.0f, 0x1D / 255.0f, 1.0f);
+    };
+
+    size_t live = g_monitorStatesLive;
+
+    record();
+    std::thread([&] { MonitorClose_Hook(list); }).join();
+    CHECK(KnownMonitorState(list) == nullptr);
+    CHECK(g_monitorStatesLive == live);
+
+    record();
+    std::thread([&] { MonitorReset_Hook(list, nullptr, nullptr); }).join();
+    MonitorCommandState* fresh = MonitorStateFor(list);
+    CHECK(!fresh->hasViewport && !fresh->hasRoot1Color);
+    CHECK(g_monitorStatesLive == live + 1);
+
+    record();
+    std::thread([&] { MonitorSetGraphicsRootSignature_Hook(list, nullptr); }).join();
+    MonitorCommandState* kept = KnownMonitorState(list);
+    CHECK(kept && kept->hasViewport && !kept->hasRoot1Color);
+
+    record();
+    std::thread([&] { MonitorExecuteBundle_Hook(list, nullptr); }).join();
+    kept = KnownMonitorState(list);
+    CHECK(kept && kept->hasViewport && !kept->hasRoot1Color);
+
+    ForgetMonitorState(list);
+    CHECK(g_monitorStatesLive == live);
 }
 
 static HookCount InstallColorHooksFrom(std::vector<const char*> exports) {
@@ -3740,6 +3900,10 @@ int main() {
     TestDarkModeAttribute();
     TestThemedWindows();
     TestMenuThemes();
+    TestMenuThemesFull();
+    TestSysBrushDestroyed();
+    TestLastErrorKept();
+    TestForeignChildWindow();
     TestGdiProduced();
     TestKnownModules();
     TestModuleRangeUnload();
@@ -3751,6 +3915,7 @@ int main() {
     TestMonitorBandRecolor();
     TestMonitorConstantShape();
     TestMonitorReset();
+    TestMonitorListMovesThread();
     TestMonitorRecolorOrder();
     TestMonitorRootSignature();
     TestSettingsChangedRetriesBothWaysIn();
