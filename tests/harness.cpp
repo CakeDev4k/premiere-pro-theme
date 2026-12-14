@@ -534,12 +534,36 @@ static void TestMenuThemesFull() {
     CHECK(IsMenuTheme(handle(10)));   // and nothing younger did
     CHECK(g_menuThemeHighWater == kThemeSlots);
 
+    // Slot order is not age. The oldest left is 10; opened again, it is the
+    // youngest, and 11 goes instead.
+    RememberMenuTheme(handle(10));
+    RememberMenuTheme(handle(1000));
+    CHECK(IsMenuTheme(handle(10)));
+    CHECK(!IsMenuTheme(handle(11)));
+    CHECK(IsMenuTheme(handle(12)));
+
+    // A freed slot that was refilled holds a young theme, wherever it is.
+    for (HTHEME& theme : g_menuThemes) {
+        if (theme == handle(12)) {
+            theme = nullptr;
+        }
+    }
+
+    RememberMenuTheme(handle(1001));
+    RememberMenuTheme(handle(1002));
+    CHECK(IsMenuTheme(handle(1001)));
+    CHECK(!IsMenuTheme(handle(13)));
+
     for (HTHEME& theme : g_menuThemes) {
         theme = nullptr;
     }
 
+    for (ULONGLONG& opened : g_menuThemeOpened) {
+        opened = 0;
+    }
+
     g_menuThemeHighWater = 0;
-    g_menuThemeNext = 0;
+    g_menuThemeClock = 0;
 }
 
 /*
@@ -3791,6 +3815,43 @@ static const FingerprintCase kFingerprintCases[] = {
 // No real table is one slot long, so every table found with this is unmeasured.
 static constexpr VtableLayout kNoLength[kMostLayouts] = {{1, 0}};
 
+// How far a method may have moved, from the newest layout on the list.
+static void TestMeasuredReach() {
+    constexpr VtableLayout none[kMostLayouts] = {};
+    constexpr VtableLayout grown[kMostLayouts] = {{20, 3}, {48, 7}};
+
+    CHECK(!WithinMeasuredReach(none, 48, 0));
+
+    // Two slots more: it stayed or moved forward by up to two.
+    CHECK(!WithinMeasuredReach(grown, 50, 6));
+    CHECK(WithinMeasuredReach(grown, 50, 7));
+    CHECK(WithinMeasuredReach(grown, 50, 9));
+    CHECK(!WithinMeasuredReach(grown, 50, 10));
+
+    // Two fewer: it stayed or moved back by up to two.
+    CHECK(!WithinMeasuredReach(grown, 46, 4));
+    CHECK(WithinMeasuredReach(grown, 46, 5));
+    CHECK(WithinMeasuredReach(grown, 46, 7));
+    CHECK(!WithinMeasuredReach(grown, 46, 8));
+
+    // Shrunk by more than its index: back to the first slot, not past it.
+    CHECK(WithinMeasuredReach(grown, 30, 0));
+
+    // Every move measured so far is within reach of the layout before it.
+    auto check = [](const VtableLayout* layouts) {
+        for (size_t i = 1; i < kMostLayouts && layouts[i].slots; i++) {
+            VtableLayout before[kMostLayouts] = {layouts[i - 1]};
+            CHECK(WithinMeasuredReach(before, layouts[i].slots, layouts[i].index));
+        }
+    };
+
+    check(kSurfaceLayouts);
+
+    for (const auto& content : kContentVtables) {
+        check(content.layouts);
+    }
+}
+
 static void CheckFingerprintsIn(HMODULE image, bool newer, const char* name) {
     for (const FingerprintCase& c : kFingerprintCases) {
         size_t slots = 0;
@@ -3847,6 +3908,25 @@ static void CheckFingerprintsIn(HMODULE image, bool newer, const char* name) {
                           reinterpret_cast<void*>(NewBrush_Hook), &original, &count);
     CHECK(count.installed == 1);
     CHECK(g_hookCalls == before + 1);
+
+    // Theme has 13 slots and GetColor is at 5. A measured layout that
+    // could not have led there turns the same match away.
+    struct Reach { VtableLayout layouts[kMostLayouts]; bool hooked; };
+    const Reach reaches[] = {
+        {{{12, 5}}, true}, {{{12, 3}}, false}, {{{14, 6}}, true}, {{{14, 7}}, false}};
+
+    for (const Reach& r : reaches) {
+        HookCount reached;
+        g_foundVtableCount = 0;
+        InstallHookFromVtable(image, ".?AVTheme@ui@dvaui@@", r.layouts,
+                              &kThemeGetColorBody, L"Theme::GetColor",
+                              reinterpret_cast<void*>(NewBrush_Hook), &original,
+                              &reached);
+        CHECK(reached.installed == (r.hooked ? 1 : 0));
+        CHECK(reached.missing == (r.hooked ? 0 : 1));
+    }
+
+    g_foundVtableCount = 0;
 
     // And without a fingerprint, still refused.
     InstallHookFromVtable(image, ".?AVUI_Swatch@controls@dvaui@@", kNoLength,
@@ -3938,6 +4018,7 @@ int main() {
     TestVtableLayouts();
     TestLayoutsInModule();
     TestStaticToolkit();
+    TestMeasuredReach();
     TestBodyFingerprints();
     TestMenuTextOptions();
     TestMenuBarGate();

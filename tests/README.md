@@ -49,6 +49,8 @@ the Windhawk API stubbed out. They cover:
 - the popup swatches under either of their names, the six arguments 26.3 gives
   them passed through in order, inside a content scope, with what the slot
   answers passed back;
+- how far a body match may sit from the last measured slot, with every move
+  measured so far inside that reach and a match outside it refused;
 - the lists of measured vtable layouts: a length on the list gives its own
   slot, the end of a list is no length, and two hooks in one table share one
   search;
