@@ -524,42 +524,48 @@ static void TestMenuThemesFull() {
 
     auto handle = [](size_t i) { return reinterpret_cast<HTHEME>(0x10000 + i * 16); };
 
-    for (size_t i = 0; i < kThemeSlots + 10; i++) {
+    for (size_t i = 0; i < kThemeSlots; i++) {
         RememberMenuTheme(handle(i));
-        CHECK(IsMenuTheme(handle(i)));
     }
 
-    CHECK(!IsMenuTheme(handle(0)));   // the oldest went
-    CHECK(!IsMenuTheme(handle(9)));
-    CHECK(IsMenuTheme(handle(10)));   // and nothing younger did
     CHECK(g_menuThemeHighWater == kThemeSlots);
 
-    // Slot order is not age. The oldest left is 10; opened again, it is the
-    // youngest, and 11 goes instead.
-    RememberMenuTheme(handle(10));
+    // IsMenuTheme is what a draw asks, and it marks the theme as in use: 0 was
+    // opened first, but 1 is the one longest out of use now.
+    CHECK(IsMenuTheme(handle(0)));
     RememberMenuTheme(handle(1000));
-    CHECK(IsMenuTheme(handle(10)));
-    CHECK(!IsMenuTheme(handle(11)));
-    CHECK(IsMenuTheme(handle(12)));
+    CHECK(IsMenuTheme(handle(1000)));
+    CHECK(IsMenuTheme(handle(0)));
+    CHECK(!IsMenuTheme(handle(1)));
+    CHECK(IsMenuTheme(handle(2)));
 
-    // A freed slot that was refilled holds a young theme, wherever it is.
-    for (HTHEME& theme : g_menuThemes) {
-        if (theme == handle(12)) {
-            theme = nullptr;
-        }
-    }
-
+    // Opening one again counts too, so 4 goes and not 3.
+    RememberMenuTheme(handle(3));
     RememberMenuTheme(handle(1001));
+    CHECK(IsMenuTheme(handle(3)));
+    CHECK(!IsMenuTheme(handle(4)));
+
+    // A freed slot is taken before anything is dropped, and what refills it is
+    // young wherever it sits.
+    ForgetMenuTheme(handle(5));
     RememberMenuTheme(handle(1002));
-    CHECK(IsMenuTheme(handle(1001)));
-    CHECK(!IsMenuTheme(handle(13)));
+    RememberMenuTheme(handle(1003));
+    CHECK(IsMenuTheme(handle(1002)));
+    CHECK(!IsMenuTheme(handle(6)));
+    CHECK(IsMenuTheme(handle(7)));
+
+    // The main window's theme: opened once, drawn with for a whole session.
+    for (size_t i = 0; i < kThemeSlots * 3; i++) {
+        RememberMenuTheme(handle(2000 + i));
+        CHECK(IsMenuTheme(handle(0)));
+    }
 
     for (HTHEME& theme : g_menuThemes) {
         theme = nullptr;
     }
 
-    for (ULONGLONG& opened : g_menuThemeOpened) {
-        opened = 0;
+    for (volatile LONG64& used : g_menuThemeUsed) {
+        used = 0;
     }
 
     g_menuThemeHighWater = 0;

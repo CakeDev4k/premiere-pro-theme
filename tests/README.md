@@ -41,7 +41,8 @@ the Windhawk API stubbed out. They cover:
   untouched;
 - a command list that is recorded on one thread and then closed, reset or
   rebound on another, which must leave nothing behind to replay;
-- the menu theme bookkeeping, including that a full list drops its oldest entry;
+- the menu theme bookkeeping, including that a full list drops the
+  entry longest out of use, and never one still drawn with;
 - that a system brush destroyed by a window class going away is replaced;
 - that a successful LoadLibrary still reports no error after the mod's hook;
 - that another process's child window is never themed;
